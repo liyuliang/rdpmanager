@@ -81,6 +81,12 @@ Section "MainSection" SEC01
   SetShellVarContext all
   SetOutPath "$INSTDIR"
 
+  ; 关闭正在运行的旧版实例（可能隐藏在系统托盘中），
+  ; 否则 Windows 会锁定 .exe 文件导致无法覆盖。
+  ExecWait 'taskkill /f /im rdpmanager.exe' $0
+  ; 等待进程完全退出、文件句柄释放
+  Sleep 1500
+
   File "/oname=rdpmanager.exe" "${BIN_PATH}"
 
   CreateShortcut "$SMPROGRAMS\${APP_DISPLAY_NAME}.lnk" "$INSTDIR\rdpmanager.exe"
@@ -100,6 +106,10 @@ SectionEnd
 Section "Uninstall"
   SetRegView 64
   SetShellVarContext all
+
+  ; 卸载前关闭正在运行的实例
+  ExecWait 'taskkill /f /im rdpmanager.exe' $0
+  Sleep 1000
 
   Delete "$SMPROGRAMS\${APP_DISPLAY_NAME}.lnk"
   Delete "$DESKTOP\${APP_DISPLAY_NAME}.lnk"
