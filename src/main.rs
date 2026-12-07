@@ -731,6 +731,8 @@ struct UpdateModalState {
     progress_done: u64,
     progress_total: u64,
     error: Option<String>,
+    /// 弹窗已显示的帧数，用于跳过首帧的 backdrop 误关闭。
+    frames_shown: u32,
 }
 
 impl App {
@@ -2437,6 +2439,7 @@ impl App {
             progress_done: 0,
             progress_total: 0,
             error: None,
+            frames_shown: 0,
         });
         let tx = self.update_tx.clone();
         let ctx_bg = ctx.clone();
@@ -2463,6 +2466,7 @@ impl App {
                                 progress_done: 0,
                                 progress_total: 0,
                                 error: None,
+                                frames_shown: 0,
                             });
                         }
                     }
@@ -2694,7 +2698,10 @@ impl App {
             }
         });
 
-        if !state.updating
+        // 跳过前 2 帧的 backdrop 关闭检测：点击「检查更新」按钮的鼠标释放
+        // 会在弹窗首帧被 backdrop_response.clicked() 误捕获，导致弹窗一闪而过。
+        state.frames_shown = state.frames_shown.saturating_add(1);
+        if !state.updating && state.frames_shown > 2
             && (resp.backdrop_response.clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape)))
         {
             close_modal = true;
