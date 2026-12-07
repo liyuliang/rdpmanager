@@ -96,7 +96,7 @@ fn load_cjk_font() -> Option<Vec<u8>> {
             std::env::var_os("WINDIR").unwrap_or_else(|| "C:/Windows".into()),
         )
         .join("Fonts");
-        ["msyh.ttc", "simhei.ttf", "simsun.ttc"]
+        ["msyhl.ttc", "msyhbd.ttc", "msyh.ttc", "simhei.ttf", "simsun.ttc"]
             .iter()
             .map(|f| fonts.join(f))
             .collect()
@@ -451,16 +451,35 @@ impl egui::Widget for ModernButton<'_> {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
         let font = FontId::proportional(13.5);
         let color = self.kind.text_color();
-        let text_w = if self.label.is_empty() {
-            0.0
+        let icon_gap = if self.icon.is_some() { 20.0 } else { 0.0 };
+        // When min_w is set and the label is short, skip the expensive
+        // layout_no_wrap call (which allocates a String + Arc<Galley>).
+        // We only need the measurement when the text might be wider than min_w.
+        let w = if self.label.is_empty() {
+            (icon_gap + 26.0_f32).max(self.min_w)
+        } else if self.min_w > 0.0 {
+            // Estimate: CJK chars ~13.5px each at font size 13.5, ASCII ~7px.
+            // If conservative estimate fits in min_w, skip measurement.
+            let est_chars = self.label.chars().count();
+            let est_w = (est_chars as f32) * 13.5 + icon_gap + 26.0;
+            if est_w <= self.min_w {
+                self.min_w
+            } else {
+                let text_w = ui
+                    .painter()
+                    .layout_no_wrap(self.label.to_owned(), font.clone(), color)
+                    .size()
+                    .x;
+                (text_w + icon_gap + 26.0).max(self.min_w)
+            }
         } else {
-            ui.painter()
+            let text_w = ui
+                .painter()
                 .layout_no_wrap(self.label.to_owned(), font.clone(), color)
                 .size()
-                .x
+                .x;
+            (text_w + icon_gap + 26.0).max(self.min_w)
         };
-        let icon_gap = if self.icon.is_some() { 20.0 } else { 0.0 };
-        let w = (text_w + icon_gap + 26.0).max(self.min_w);
 
         let (rect, response) =
             ui.allocate_exact_size(vec2(w, self.height), egui::Sense::click());
@@ -1146,7 +1165,7 @@ impl App {
         let status = self
             .status
             .as_ref()
-            .map(|(m, e, _)| (m.clone(), *e));
+            .map(|(m, e, _)| (m.as_str(), *e));
         let count = self.store.entries.len();
 
         egui::Panel::bottom(egui::Id::new("app_status"))
@@ -1157,8 +1176,8 @@ impl App {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if let Some((msg, is_error)) = &status {
-                        let color = if *is_error { DANGER } else { SUCCESS };
+                    if let Some((msg, is_error)) = status {
+                        let color = if is_error { DANGER } else { SUCCESS };
                         let (dot, _) =
                             ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
                         ui.painter().circle_filled(dot.center(), 4.0, color);
@@ -1239,19 +1258,18 @@ impl App {
     #[allow(clippy::too_many_lines)]
     fn draw_table(&mut self, ui: &mut egui::Ui) {
         let filter = self.filter.trim().to_ascii_lowercase();
-        let entries: Vec<Entry> = self
+        let entries: Vec<&Entry> = self
             .store
             .entries
             .iter()
             .filter(|e| {
                 filter.is_empty()
-                    || e.name.to_ascii_lowercase().contains(&filter)
-                    || e.host.to_ascii_lowercase().contains(&filter)
+                    || contains_ignore_ascii_case(&e.name, &filter)
+                    || contains_ignore_ascii_case(&e.host, &filter)
             })
-            .cloned()
             .collect();
         let total = entries.len();
-        let selected = self.selected.clone();
+        let selected = self.selected.as_deref();
         let interactive = !self.show_new && self.editing_id.is_none() && self.confirm_delete.is_none();
         let hover_pos = if interactive {
             ui.ctx().pointer_hover_pos()
@@ -1367,15 +1385,17 @@ impl App {
                 return;
             }
 
+            // 虚拟滚动：只布局和绘制可见行，大幅减少大列表的 CPU/GPU 开销。
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for (idx, entry) in entries.iter().enumerate() {
+                .show_rows(ui, ROW_H, total, |ui, visible_range| {
+                    for idx in visible_range {
+                        let entry = &entries[idx];
                         let row_rect = egui::Rect::from_min_size(
                             ui.available_rect_before_wrap().min,
                             vec2(full_w, ROW_H),
                         );
-                        let is_selected = selected.as_deref() == Some(entry.id.as_str());
+                        let is_selected = selected == Some(entry.id.as_str());
                         let hover = hover_pos.is_some_and(|p| row_rect.contains(p));
                         let is_last = idx + 1 == total;
                         let radius = if is_last {
@@ -1438,11 +1458,13 @@ impl App {
                                     CornerRadius::same(9),
                                     avatar_color(&entry.name),
                                 );
-                                let ch = entry.name.chars().next().unwrap_or('?').to_string();
+                                let ch = entry.name.chars().next().unwrap_or('?');
+                                let mut ch_buf = [0u8; 4];
+                                let ch_str = ch.encode_utf8(&mut ch_buf);
                                 ui.painter().text(
                                     av.center(),
                                     Align2::CENTER_CENTER,
-                                    ch,
+                                    &*ch_str,
                                     FontId::proportional(13.0),
                                     Color32::WHITE,
                                 );
@@ -1451,7 +1473,7 @@ impl App {
                                 ui.add_sized(
                                     [cols.name, ROW_H],
                                     egui::Label::new(
-                                        RichText::new(clip(&entry.name, 24))
+                                        RichText::new(display_or_dash(&entry.name))
                                             .size(13.5)
                                             .strong()
                                             .color(TEXT),
@@ -1461,7 +1483,7 @@ impl App {
                                 ui.add_sized(
                                     [cols.host, ROW_H],
                                     egui::Label::new(
-                                        RichText::new(clip(&entry.host, 38))
+                                        RichText::new(display_or_dash(&entry.host))
                                             .monospace()
                                             .size(12.5)
                                             .color(TEXT_MUTED),
@@ -1471,7 +1493,7 @@ impl App {
                                 ui.add_sized(
                                     [cols.user, ROW_H],
                                     egui::Label::new(
-                                        RichText::new(clip(&entry.username, 20))
+                                        RichText::new(display_or_dash(&entry.username))
                                             .size(12.5)
                                             .color(TEXT_MUTED),
                                     )
@@ -2739,6 +2761,22 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
+        // ── 窗口隐藏到托盘时跳过所有 UI 绘制 ──
+        // 只保留自动锁定计时和托盘事件轮询，不做任何布局/绘制工作，
+        // 避免长时间隐藏期间 egui 纹理图集和 wgpu 命令缓冲不断增长。
+        if self.hidden_to_tray {
+            if self.auth.is_enabled()
+                && self.unlocked
+                && self.last_activity.elapsed() >= Duration::from_secs(AUTO_LOCK_SECS)
+            {
+                self.lock_now();
+            }
+            // 低频心跳：每 60 秒唤醒一次仅用于处理托盘事件和自动锁定，
+            // 不执行任何 UI 绘制。
+            ctx.request_repaint_after(Duration::from_secs(60));
+            return;
+        }
+
         if !self.unlocked {
             self.draw_lock_screen(ui, &ctx);
             return;
@@ -2753,7 +2791,11 @@ impl eframe::App for App {
                 self.draw_lock_screen(ui, &ctx);
                 return;
             }
-            ctx.request_repaint_after(Duration::from_secs(5));
+            // 自动锁定检查：计算到下次超时的精确剩余时间，
+            // 避免固定 5 秒轮询导致无意义的重绘。
+            let elapsed = self.last_activity.elapsed().as_secs();
+            let remaining = AUTO_LOCK_SECS.saturating_sub(elapsed).max(1);
+            ctx.request_repaint_after(Duration::from_secs(remaining));
         }
 
         let dropped: Vec<egui::DroppedFile> = ctx.input(|i| i.raw.dropped_files.clone());
@@ -2790,13 +2832,32 @@ impl eframe::App for App {
     }
 }
 
-fn clip(s: &str, max_chars: usize) -> String {
-    if s.is_empty() {
-        return "-".to_string();
+/// Allocation-free case-insensitive ASCII substring search.
+/// Equivalent to `haystack.to_ascii_lowercase().contains(needle)` where
+/// `needle` is already all-lowercase ASCII, but without allocating a
+/// lowered copy of `haystack` on every call.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
     }
-    let mut out: String = s.chars().take(max_chars).collect();
-    if s.chars().count() > max_chars {
-        out.push('…');
+    let n = needle.len();
+    let h = haystack.as_bytes();
+    if h.len() < n {
+        return false;
     }
-    out
+    let nb = needle.as_bytes();
+    'outer: for start in 0..=(h.len() - n) {
+        for i in 0..n {
+            if h[start + i].to_ascii_lowercase() != nb[i] {
+                continue 'outer;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Return a displayable slice: empty strings become "-".
+fn display_or_dash(s: &str) -> &str {
+    if s.is_empty() { "-" } else { s }
 }
