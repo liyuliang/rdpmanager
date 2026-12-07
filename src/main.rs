@@ -2472,8 +2472,21 @@ impl App {
                     }
                     Err(e) => {
                         if manual {
-                            self.update_modal = None;
-                            self.notify(format!("检查更新失败：{e}"), true);
+                            // 保留弹窗并在其中显示错误，而不是关闭弹窗。
+                            if let Some(m) = &mut self.update_modal {
+                                m.checking = false;
+                                m.error = Some(e);
+                            } else {
+                                self.update_modal = Some(UpdateModalState {
+                                    checking: false,
+                                    info: None,
+                                    updating: false,
+                                    progress_done: 0,
+                                    progress_total: 0,
+                                    error: Some(e),
+                                    frames_shown: 0,
+                                });
+                            }
                         }
                     }
                 },
@@ -2692,6 +2705,23 @@ impl App {
                             )
                             .clicked()
                     {
+                        close_modal = true;
+                    }
+                });
+            } else {
+                // 检查失败（如 GitHub API 限流 403）且无 info 时显示错误
+                if let Some(err) = &state.error {
+                    egui::Frame::new()
+                        .fill(DANGER_SOFT)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(err.as_str()).size(12.5).color(DANGER));
+                        });
+                }
+                ui.add_space(16.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(ModernButton::new("关闭").min_w(78.0).height(32.0)).clicked() {
                         close_modal = true;
                     }
                 });
