@@ -9,6 +9,7 @@ mod updater;
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Margin, RichText, Stroke, StrokeKind,
 };
+use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use store::Entry;
@@ -699,6 +700,7 @@ struct App {
     edit_focus_pending: bool,
 
     confirm_delete: Option<String>,
+    show_export_modal: bool,
     status: Option<(String, bool, Instant)>,
 
     auth: auth::MasterAuth,
@@ -781,6 +783,7 @@ impl App {
             edit_error: None,
             edit_focus_pending: false,
             confirm_delete: None,
+            show_export_modal: false,
             status: None,
             auth,
             unlocked,
@@ -819,6 +822,7 @@ impl App {
         self.editing_id = None;
         self.edit_pass.clear();
         self.confirm_delete = None;
+        self.show_export_modal = false;
         self.show_master_modal = false;
         self.master_old.clear();
         self.master_new.clear();
@@ -861,17 +865,34 @@ impl App {
         self.status = Some((text.into(), is_error, Instant::now()));
     }
 
+    fn report_package_result(&mut self, added: usize, updated: usize) {
+        if added > 0 {
+            self.selected = self.store.entries.last().map(|e| e.id.clone());
+        }
+        let msg = match (added, updated) {
+            (0, 0) => "连接包中没有可导入的连接".to_string(),
+            (a, 0) => format!("已导入 {a} 个连接"),
+            (0, u) => format!("已更新 {u} 个连接"),
+            (a, u) => format!("已导入 {a} 个连接，更新 {u} 个"),
+        };
+        self.notify(msg, added == 0 && updated == 0);
+    }
+
     fn import_path(&mut self, path: &Path) {
         match self.store.import_path(path) {
-            Ok(entry) => {
-                self.selected = Some(entry.id.clone());
-                self.notify(format!("已导入 {}", entry.name), false);
-            }
+            Ok((added, updated)) => self.report_package_result(added, updated),
             Err(e) => self.notify(e, true),
         }
     }
 
     fn import_bytes(&mut self, name: &str, bytes: &[u8]) {
+        if name.to_ascii_lowercase().ends_with(".zip") {
+            match self.store.import_package(bytes) {
+                Ok((added, updated)) => self.report_package_result(added, updated),
+                Err(e) => self.notify(e, true),
+            }
+            return;
+        }
         match self.store.import_bytes(name, bytes) {
             Ok(entry) => {
                 self.selected = Some(entry.id.clone());
@@ -898,13 +919,43 @@ impl App {
 
     fn pick_files(&mut self) {
         let picked = rfd::FileDialog::new()
-            .set_title("选择 .rdp 文件")
-            .add_filter("远程桌面连接", &["rdp"])
+            .set_title("选择 .rdp 文件或连接包")
+            .add_filter("远程桌面连接 / 连接包", &["rdp", "zip"])
             .pick_files();
         if let Some(paths) = picked {
             for path in paths {
                 self.import_path(&path);
             }
+        }
+    }
+
+    fn export_package(&mut self, ids: Vec<String>) {
+        let bytes = match self.store.export_package(&ids) {
+            Ok(b) => b,
+            Err(e) => {
+                self.notify(e, true);
+                return;
+            }
+        };
+        let count = if ids.is_empty() {
+            self.store.entries.len()
+        } else {
+            ids.len()
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("导出连接包")
+            .set_file_name("rdpmanager-connections.zip")
+            .add_filter("连接包 (.zip)", &["zip"])
+            .save_file()
+        else {
+            return;
+        };
+        match fs::write(&path, &bytes) {
+            Ok(()) => self.notify(
+                format!("已导出 {count} 个连接（含密码），请妥善保管"),
+                false,
+            ),
+            Err(e) => self.notify(format!("保存导出文件失败: {e}"), true),
         }
     }
 
@@ -994,6 +1045,7 @@ impl App {
         let mut filter = std::mem::take(&mut self.filter);
         let mut clicked_new = false;
         let mut clicked_import = false;
+        let mut clicked_export = false;
         let mut clicked_master = false;
         let mut clicked_lock = false;
         let mut clicked_update = false;
@@ -1056,6 +1108,16 @@ impl App {
                                 .clicked()
                             {
                                 clicked_new = true;
+                            }
+                            if ui
+                                .add(
+                                    ModernButton::new("导出")
+                                        .icon(Icon::Upload)
+                                        .min_w(76.0),
+                                )
+                                .clicked()
+                            {
+                                clicked_export = true;
                             }
                             if ui
                                 .add(
@@ -1123,7 +1185,7 @@ impl App {
                                     top: 0,
                                     bottom: 0,
                                 });
-                            let resp = ui.add_sized([220.0, 32.0], edit);
+                            let resp = ui.add_sized([ui.available_width().min(220.0), 32.0], edit);
                             paint_icon(
                                 ui.painter(),
                                 Icon::Search,
@@ -1150,6 +1212,13 @@ impl App {
         }
         if clicked_import {
             self.pick_files();
+        }
+        if clicked_export {
+            if self.store.entries.is_empty() {
+                self.notify("没有可导出的连接", true);
+            } else {
+                self.show_export_modal = true;
+            }
         }
         if clicked_master {
             self.open_master_modal();
@@ -1188,7 +1257,7 @@ impl App {
                     } else {
                         ui.label(
                             RichText::new(
-                                "双击任意一行启动连接 · 把 .rdp 文件拖进窗口即可导入",
+                                "双击任意一行启动连接 · 把 .rdp 或连接包拖进窗口即可导入",
                             )
                             .size(12.0)
                             .color(TEXT_FAINT),
@@ -1362,7 +1431,7 @@ impl App {
                 ui.painter().text(
                     pos2(er.center().x, er.min.y + 150.0),
                     Align2::CENTER_CENTER,
-                    "点「新增连接」创建，或把 .rdp 文件拖进窗口导入",
+                    "点「新增连接」创建，或拖入 .rdp / 连接包导入",
                     FontId::proportional(12.5),
                     TEXT_MUTED,
                 );
@@ -1892,6 +1961,102 @@ impl App {
         }
     }
 
+    fn draw_export_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_export_modal {
+            return;
+        }
+        let mut export_all = false;
+        let mut export_selected: Option<String> = None;
+        let mut cancel = false;
+        let count = self.store.entries.len();
+        let selected = self.selected.clone();
+        let selected_name = selected.as_ref().and_then(|id| {
+            self.store
+                .entries
+                .iter()
+                .find(|e| &e.id == id)
+                .map(|e| e.name.clone())
+        });
+
+        let modal = egui::Modal::new(egui::Id::new("export_modal"))
+            .backdrop_color(Color32::from_rgba_unmultiplied_const(6, 9, 16, 175))
+            .frame(modal_frame());
+
+        modal.show(ctx, |ui| {
+            ui.set_width(360.0);
+
+            let (tile, _) = ui.allocate_exact_size(vec2(36.0, 36.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(tile, CornerRadius::same(10), ACCENT_SOFT);
+            paint_icon(ui.painter(), Icon::Upload, tile.center(), 18.0, ACCENT);
+
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("导出连接")
+                    .size(15.5)
+                    .strong()
+                    .color(TEXT),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "导出为 .zip 连接包，包含每个连接的 .rdp 文件及已保存的密码，请妥善保管。",
+                )
+                .size(12.5)
+                .color(TEXT_MUTED),
+            );
+
+            let all_label = format!("导出全部 ({count})");
+            let one_label = selected_name
+                .as_ref()
+                .map(|name| format!("仅导出「{name}」"));
+            ui.add_space(16.0);
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    if ui
+                        .add(ModernButton::new("取消").min_w(72.0).height(32.0))
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                    if ui
+                        .add(
+                            ModernButton::new(&all_label)
+                                .kind(BtnKind::Primary)
+                                .min_w(116.0)
+                                .height(32.0),
+                        )
+                        .clicked()
+                    {
+                        export_all = true;
+                    }
+                    if let (Some(id), Some(label)) = (&selected, &one_label) {
+                        if ui
+                            .add(ModernButton::new(label).min_w(96.0).height(32.0))
+                            .clicked()
+                        {
+                            export_selected = Some(id.clone());
+                        }
+                    }
+                },
+            );
+        });
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+
+        self.show_export_modal = false;
+        if export_all {
+            self.export_package(Vec::new());
+        } else if let Some(id) = export_selected {
+            self.export_package(vec![id]);
+        } else if !cancel {
+            self.show_export_modal = true;
+        }
+    }
+
     fn draw_delete_modal(&mut self, ctx: &egui::Context) {
         let Some(id) = self.confirm_delete.clone() else {
             return;
@@ -2024,14 +2189,14 @@ impl App {
         painter.text(
             pos2(card.center().x, card.min.y + 104.0),
             Align2::CENTER_CENTER,
-            "松开鼠标以导入 .rdp 文件",
+            "松开鼠标以导入 .rdp 或连接包",
             FontId::proportional(17.0),
             TEXT,
         );
         painter.text(
             pos2(card.center().x, card.min.y + 132.0),
             Align2::CENTER_CENTER,
-            "支持一次拖入多个文件",
+            "支持一次拖入多个 .rdp 或 .zip 连接包",
             FontId::proportional(12.5),
             TEXT_MUTED,
         );
@@ -2856,6 +3021,7 @@ impl eframe::App for App {
         self.draw_new_modal(&ctx);
         self.draw_edit_modal(&ctx);
         self.draw_delete_modal(&ctx);
+        self.draw_export_modal(&ctx);
         self.draw_master_modal(&ctx);
         self.draw_update_modal(&ctx);
 

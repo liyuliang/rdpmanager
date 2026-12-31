@@ -1,6 +1,13 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+const PACKAGE_FORMAT: &str = "rdpmanager-connections";
+const MANIFEST_NAME: &str = "connections.json";
 
 /// One saved remote desktop connection.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -220,21 +227,190 @@ impl Store {
         Ok(entry)
     }
 
-    pub fn import_path(&mut self, src: &Path) -> Result<Entry, String> {
-        let is_rdp = src
+    /// Import either a single `.rdp` file or a `.zip` connection package.
+    /// Returns `(added, updated)` for packages, or `(1, 0)` for a single `.rdp`.
+    pub fn import_path(&mut self, src: &Path) -> Result<(usize, usize), String> {
+        let ext = src
             .extension()
             .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("rdp"));
-        if !is_rdp {
-            return Err(format!("不是 .rdp 文件: {}", src.display()));
-        }
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let bytes = fs::read(src).map_err(|e| format!("读取 {} 失败: {e}", src.display()))?;
-        let name = src
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("imported.rdp")
-            .to_string();
-        self.import_bytes(&name, &bytes)
+        match ext.as_str() {
+            "rdp" => {
+                let name = src
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("imported.rdp")
+                    .to_string();
+                self.import_bytes(&name, &bytes)?;
+                Ok((1, 0))
+            }
+            "zip" => self.import_package(&bytes),
+            _ => Err(format!("不是 .rdp 或连接包文件: {}", src.display())),
+        }
+    }
+
+    /// Export connections as a `.zip` package containing each `.rdp` file plus
+    /// `connections.json` with metadata (including saved passwords).
+    /// When `ids` is empty all connections are exported.
+    pub fn export_package(&self, ids: &[String]) -> Result<Vec<u8>, String> {
+        let entries: Vec<&Entry> = if ids.is_empty() {
+            self.entries.iter().collect()
+        } else {
+            self.entries
+                .iter()
+                .filter(|e| ids.iter().any(|id| id == &e.id))
+                .collect()
+        };
+        if entries.is_empty() {
+            return Err("没有可导出的连接".to_string());
+        }
+
+        let mut manifest = PackageManifest {
+            format: PACKAGE_FORMAT.to_string(),
+            version: 1,
+            entries: Vec::with_capacity(entries.len()),
+        };
+        let buf = Cursor::new(Vec::new());
+        let mut writer = ZipWriter::new(buf);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        for (index, entry) in entries.iter().enumerate() {
+            let file = safe_zip_file(&entry.file)
+                .unwrap_or_else(|_| format!("connection_{index}.rdp"));
+            let bytes = fs::read(self.rdp_dir.join(&entry.file))
+                .unwrap_or_else(|_| build_rdp(&entry.host, &entry.username).into_bytes());
+            writer
+                .start_file(&file, options)
+                .map_err(|e| format!("写入连接包失败: {e}"))?;
+            writer
+                .write_all(&bytes)
+                .map_err(|e| format!("写入连接包失败: {e}"))?;
+            manifest.entries.push(PackageEntry {
+                name: entry.name.clone(),
+                host: entry.host.clone(),
+                username: entry.username.clone(),
+                password: entry.password.clone(),
+                file,
+            });
+        }
+
+        let json = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| format!("序列化连接包清单失败: {e}"))?;
+        writer
+            .start_file(MANIFEST_NAME, options)
+            .map_err(|e| format!("写入连接包清单失败: {e}"))?;
+        writer
+            .write_all(json.as_bytes())
+            .map_err(|e| format!("写入连接包清单失败: {e}"))?;
+        let cursor = writer.finish().map_err(|e| format!("生成连接包失败: {e}"))?;
+        Ok(cursor.into_inner())
+    }
+
+    /// Import a `.zip` connection package produced by `export_package`.
+    /// Matching `(name, host, username)` entries are updated in place;
+    /// others are added. Returns `(added, updated)`.
+    pub fn import_package(&mut self, bytes: &[u8]) -> Result<(usize, usize), String> {
+        let mut archive =
+            ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("无法读取连接包: {e}"))?;
+        let mut manifest_bytes = None;
+        let mut files = HashMap::new();
+        for i in 0..archive.len() {
+            let mut file = archive
+                .by_index(i)
+                .map_err(|e| format!("读取连接包条目失败: {e}"))?;
+            let name = file
+                .name()
+                .map_err(|e| format!("读取连接包文件名失败: {e}"))?
+                .into_owned();
+            if name == MANIFEST_NAME {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut file, &mut text)
+                    .map_err(|e| format!("读取连接包清单失败: {e}"))?;
+                manifest_bytes = Some(text);
+            } else if name.to_ascii_lowercase().ends_with(".rdp") {
+                let mut data = Vec::new();
+                std::io::Read::read_to_end(&mut file, &mut data)
+                    .map_err(|e| format!("读取连接包文件失败: {e}"))?;
+                files.insert(name, data);
+            }
+        }
+        let manifest_text =
+            manifest_bytes.ok_or_else(|| "连接包缺少 connections.json".to_string())?;
+        let manifest: PackageManifest = serde_json::from_str(&manifest_text)
+            .map_err(|e| format!("解析连接包清单失败: {e}"))?;
+        if manifest.format != PACKAGE_FORMAT {
+            return Err("不是 RDP Manager 连接包".to_string());
+        }
+
+        // Validate every entry before modifying the store.
+        let mut prepared: Vec<(String, String, String, String, Vec<u8>)> =
+            Vec::with_capacity(manifest.entries.len());
+        for item in manifest.entries {
+            let file = safe_zip_file(&item.file)?;
+            let rdp_bytes = files.get(&file).cloned().unwrap_or_else(|| {
+                build_rdp(&item.host, &item.username).into_bytes()
+            });
+            let (rdp_host, rdp_user) = parse_rdp_meta(&decode_rdp_text(&rdp_bytes));
+            let host = if item.host.trim().is_empty() {
+                rdp_host
+            } else {
+                item.host.trim().to_string()
+            };
+            let username = if item.username.trim().is_empty() {
+                rdp_user
+            } else {
+                item.username.trim().to_string()
+            };
+            if host.is_empty() {
+                return Err(format!("连接包中的「{}」缺少地址", item.name));
+            }
+            let name = if item.name.trim().is_empty() {
+                host.clone()
+            } else {
+                item.name.trim().to_string()
+            };
+            prepared.push((name, host, username, item.password, rdp_bytes));
+        }
+
+        fs::create_dir_all(&self.rdp_dir).map_err(|e| format!("创建目录失败: {e}"))?;
+        let mut added = 0;
+        let mut updated = 0;
+        for (name, host, username, password, rdp_bytes) in prepared {
+            let key = (
+                name.to_ascii_lowercase(),
+                host.to_ascii_lowercase(),
+                username.to_ascii_lowercase(),
+            );
+            if let Some(entry) = self.entries.iter_mut().find(|e| {
+                (
+                    e.name.to_ascii_lowercase(),
+                    e.host.to_ascii_lowercase(),
+                    e.username.to_ascii_lowercase(),
+                ) == key
+            }) {
+                entry.password = password;
+                fs::write(self.rdp_dir.join(&entry.file), rdp_bytes)
+                    .map_err(|e| format!("写入 .rdp 失败: {e}"))?;
+                updated += 1;
+            } else {
+                let file = self.unique_file(&name);
+                fs::write(self.rdp_dir.join(&file), rdp_bytes)
+                    .map_err(|e| format!("写入 .rdp 失败: {e}"))?;
+                self.entries.push(Entry {
+                    id: self.new_id(),
+                    name,
+                    host,
+                    username,
+                    password,
+                    file,
+                });
+                added += 1;
+            }
+        }
+        self.save()?;
+        Ok((added, updated))
     }
 
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
@@ -249,6 +425,36 @@ impl Store {
         }
         Ok(())
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PackageManifest {
+    format: String,
+    #[serde(default)]
+    version: u32,
+    entries: Vec<PackageEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PackageEntry {
+    name: String,
+    host: String,
+    username: String,
+    #[serde(default)]
+    password: String,
+    file: String,
+}
+
+/// Only flat `.rdp` file names are allowed inside a connection package.
+fn safe_zip_file(name: &str) -> Result<String, String> {
+    if name.is_empty()
+        || name.contains(['/', '\\', '\0'])
+        || name.contains("..")
+        || !name.to_ascii_lowercase().ends_with(".rdp")
+    {
+        return Err(format!("连接包包含无效文件路径: {name}"));
+    }
+    Ok(name.to_string())
 }
 
 fn sanitize(s: &str) -> String {
@@ -385,4 +591,136 @@ fn parse_rdp_meta(text: &str) -> (String, String) {
         }
     }
     (host, username)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_store() -> (Store, PathBuf) {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "rdpmanager-test-{}-{id}",
+            std::process::id()
+        ));
+        let rdp_dir = root.join("rdp");
+        fs::create_dir_all(&rdp_dir).unwrap();
+        (
+            Store {
+                root: root.clone(),
+                rdp_dir,
+                entries: Vec::new(),
+            },
+            root,
+        )
+    }
+
+    fn cleanup(root: &Path) {
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn export_import_round_trip_preserves_passwords_and_rdp_settings() {
+        let (mut store, root) = temp_store();
+        let e = store
+            .create("生产服务器".into(), "10.0.0.1".into(), "admin".into(), "s3cr3t".into())
+            .unwrap();
+        // Add custom .rdp setting that must survive the round-trip.
+        let rdp = store.rdp_path(&e);
+        let mut text = fs::read_to_string(&rdp).unwrap();
+        text.push_str("gatewayhostname:s:gateway.example.com\n");
+        fs::write(&rdp, text).unwrap();
+
+        let package = store.export_package(&[]).unwrap();
+        let (mut restored, root2) = temp_store();
+        let (added, updated) = restored.import_package(&package).unwrap();
+        assert_eq!((added, updated), (1, 0));
+        assert_eq!(restored.entries.len(), 1);
+        let e2 = &restored.entries[0];
+        assert_eq!(e2.name, "生产服务器");
+        assert_eq!(e2.host, "10.0.0.1");
+        assert_eq!(e2.username, "admin");
+        assert_eq!(e2.password, "s3cr3t");
+        let restored_rdp = fs::read_to_string(restored.rdp_path(e2)).unwrap();
+        assert!(restored_rdp.contains("gatewayhostname:s:gateway.example.com"));
+        assert!(restored_rdp.contains("full address:s:10.0.0.1"));
+
+        cleanup(&root);
+        cleanup(&root2);
+    }
+
+    #[test]
+    fn reimport_updates_existing_entry_without_duplicates() {
+        let (mut store, root) = temp_store();
+        store
+            .create("dev".into(), "192.168.1.10".into(), "user".into(), "old".into())
+            .unwrap();
+        let package = {
+            let (mut src, root2) = temp_store();
+            src.create("dev".into(), "192.168.1.10".into(), "user".into(), "new".into())
+                .unwrap();
+            let bytes = src.export_package(&[]).unwrap();
+            cleanup(&root2);
+            bytes
+        };
+        let (added, updated) = store.import_package(&package).unwrap();
+        assert_eq!((added, updated), (0, 1));
+        assert_eq!(store.entries.len(), 1);
+        assert_eq!(store.entries[0].password, "new");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn export_selected_ids_and_import_path_zip() {
+        let (mut store, root) = temp_store();
+        let a = store.create("a".into(), "10.0.0.1".into(), "".into(), "p1".into()).unwrap();
+        store.create("b".into(), "10.0.0.2".into(), "".into(), "p2".into()).unwrap();
+        let package = store.export_package(&[a.id.clone()]).unwrap();
+        let zip_path = root.join("backup.zip");
+        fs::write(&zip_path, &package).unwrap();
+
+        let (mut restored, root2) = temp_store();
+        assert_eq!(restored.import_path(&zip_path).unwrap(), (1, 0));
+        assert_eq!(restored.entries.len(), 1);
+        assert_eq!(restored.entries[0].name, "a");
+        assert_eq!(restored.entries[0].password, "p1");
+
+        cleanup(&root);
+        cleanup(&root2);
+    }
+
+    #[test]
+    fn rejects_non_package_zip_and_traversal_paths() {
+        let (mut store, root) = temp_store();
+        let buf = Cursor::new(Vec::new());
+        let mut writer = ZipWriter::new(buf);
+        writer
+            .start_file("safe.rdp", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"full address:s:1.2.3.4\n").unwrap();
+        writer
+            .start_file(MANIFEST_NAME, SimpleFileOptions::default())
+            .unwrap();
+        writer
+            .write_all(
+                br#"{"format":"rdpmanager-connections","version":1,"entries":[{"name":"evil","host":"1.2.3.4","username":"","password":"","file":"../outside.rdp"}]}"#,
+            )
+            .unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        assert!(store.import_package(&bytes).is_err());
+
+        let buf = Cursor::new(Vec::new());
+        let mut writer = ZipWriter::new(buf);
+        writer
+            .start_file(MANIFEST_NAME, SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(br#"{"format":"other","entries":[]}"#).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        assert!(store.import_package(&bytes).is_err());
+        assert!(store.entries.is_empty());
+        cleanup(&root);
+    }
 }
